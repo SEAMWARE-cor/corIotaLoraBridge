@@ -85,6 +85,7 @@ iotagent-lorawan has no downlinks.
 
 | `servers` member | |
 |---|---|
+| (its name) | 1 to 63 characters, no `/`: an endpoint begins with it |
 | `kind` | `ttn` (The Things Stack v3) or `chirpstack` (v4) |
 | `uri` | `mqtt://host[:port]` (1883) or `mqtts://host[:port]` (8883) |
 | `username`, `password` | the integration's credentials - TTN: `<applicationId>`, an API key |
@@ -96,9 +97,18 @@ iotagent-lorawan has no downlinks.
 The provisioning API (a DataChannel comes from the configuration file), CBOR downlinks, confirmed
 downlinks, the network servers' other events (join, ack, status), ChirpStack v3's topics.
 
-## Build and test
+## Testing
 
-    make && make test          # libmosquitto-dev; the tests run mosquitto and python3-paho-mqtt
+    make                 # libmosquitto-dev
+    make unit            # the unit tests: no broker, no MQTT server - test/unitTests/, one file per source file
+    make unit-san        # ... under the address and undefined-behaviour sanitizers
+    make unit-valgrind   # ... under valgrind
+    make test            # the functional tests: a broker with this plugin; mosquitto and python3-paho-mqtt
+    make coverage        # both, and the lines of each source file that they ran
 
-`test/funcTests/netserver.py` plays both network servers over a private mosquitto on port 11886: their
+The unit tests register and drive the plugin as the broker does, with corBridge's `bridgeTestBroker` on the
+broker's side; libmosquitto talks to an MQTT server of the test's own (`loraTest.c`). The codecs are checked with
+the examples of the Cayenne LPP documentation, RFC 8949 (CBOR) and RFC 4648 (base64), and with frames that are cut.
+
+In the functional tests `test/funcTests/netserver.py` plays both network servers over a private mosquitto on port 11886: their
 uplinks, a listener for the downlinks, Cayenne LPP frames written out by hand, CBOR.
