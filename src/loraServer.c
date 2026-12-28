@@ -504,12 +504,12 @@ static void onConnect(struct mosquitto* m, void* userdata, int rc)
   }
 
   pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelState);
-  sP->connected = true;
-
   //
-  // Every application a DataChannel has - again after a reconnect: a clean session forgets them
+  // Every application a DataChannel has - again after a reconnect: a clean session forgets them. Connected under the mutex: a
+  // DataChannel added meanwhile is subscribed to here, or by loraEndpointAdd - not by both
   //
   pthread_mutex_lock(&mutex);
+  sP->connected = true;
   for (Endpoint* eP = endpointList; eP != NULL; eP = eP->next)
   {
     bool earlier = false;                             // an application once, however many DataChannels have it
