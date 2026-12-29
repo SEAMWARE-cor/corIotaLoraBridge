@@ -26,8 +26,8 @@
 #include <stdbool.h>                                  // bool
 #include <stdint.h>                                   // int64_t
 #include <stdio.h>                                    // snprintf, sscanf
-#include <stdlib.h>                                   // malloc, calloc, free, atoi, getenv
-#include <string.h>                                   // strcmp, strncmp, strchr, strdup, strlen
+#include <stdlib.h>                                   // malloc, calloc, free, strtol, getenv
+#include <string.h>                                   // strcmp, strncmp, strchr, strcspn, strdup, strlen
 #include <time.h>                                     // struct tm, timegm
 
 #include <mosquitto.h>                                // mosquitto_*
@@ -164,6 +164,10 @@ static int64_t isoParse(const char* s)
   if ((sscanf(s, "%4d-%2d-%2dT%2d:%2d:%2d%n", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &n) != 6) || (n != 19))
     return 0;
 
+  if ((tm.tm_year < 1970) || (tm.tm_year > 2261) || (tm.tm_mon < 1) || (tm.tm_mon > 12) || (tm.tm_mday < 1) || (tm.tm_mday > 31) ||
+      (tm.tm_hour < 0) || (tm.tm_hour > 23) || (tm.tm_min < 0) || (tm.tm_min > 59) || (tm.tm_sec < 0) || (tm.tm_sec > 60))
+    return 0;                                         // 2262: the last that nanoseconds in 64 bits reach
+
   const char* cP     = &s[n];
   int64_t     frac   = 0;
   int         digits = 0;
@@ -189,12 +193,19 @@ static int64_t isoParse(const char* s)
   {
     int hh, mm;
 
-    if (sscanf(cP + 1, "%2d:%2d", &hh, &mm) != 2)
+    n = 0;
+    if ((sscanf(cP + 1, "%2d:%2d%n", &hh, &mm, &n) != 2) || (n != 5) || (hh < 0) || (hh > 23) || (mm < 0) || (mm > 59))
       return 0;
 
-    offset = ((*cP == '+') ? 1 : -1) * (hh * 3600 + mm * 60);
+    offset  = ((*cP == '+') ? 1 : -1) * (hh * 3600 + mm * 60);
+    cP     += 6;
   }
-  else if (*cP != 'Z')
+  else if (*cP == 'Z')
+    cP++;
+  else
+    return 0;
+
+  if (*cP != 0)
     return 0;
 
   tm.tm_year -= 1900;
@@ -380,7 +391,8 @@ static void uplinkIn(Server* sP, const char* topic, const char* payload, int len
 
   if (text != NULL)
   {
-    memcpy(text, payload, len);
+    if (len > 0)                                      // an empty message has no payload: NULL
+      memcpy(text, payload, len);
     text[len] = 0;
     msgP = corJsonParse(&cj, text);
   }
@@ -419,7 +431,7 @@ static void uplinkIn(Server* sP, const char* topic, const char* payload, int len
       else if (model == ModelLpp)
       {
         decodedP = corTreeObject(&ka, NULL);
-        why      = loraLppDecode(&ka, frame, frameLen, decodedP);
+        why      = (decodedP != NULL) ? loraLppDecode(&ka, frame, frameLen, decodedP) : "out of memory";
       }
       else
         decodedP = loraCborDecode(&ka, frame, frameLen, &why);
@@ -429,6 +441,7 @@ static void uplinkIn(Server* sP, const char* topic, const char* payload, int len
       why = "the decoded payload is not an object";
 
     CorNode* recordP = (why == NULL) ? corTreeObject(&ka, NULL) : NULL;
+    char*    json    = NULL;
 
     if ((recordP != NULL) && (loraFlatten(&ka, recordP, decodedP, NULL) == true))
     {
@@ -441,21 +454,20 @@ static void uplinkIn(Server* sP, const char* topic, const char* payload, int len
       if ((up.fPortP != NULL) && (up.fPortP->type == CorInt))
         corTreeChildAdd(recordP, corTreeInteger(&ka, "@fPort", up.fPortP->value.i));
 
-      int   size = corJsonFastRenderSize(recordP);
-      char* json = malloc(size + 1);
-
-      if (json != NULL)
-      {
-        corJsonFastRender(recordP, json);
-
-        int r = brokerP->sampleIn("iotalora", endpoint, json, up.time);
-
-        COR_V("iotalora: record on %s (%d): %s", endpoint, r, json);
-        free(json);
-      }
+      json = malloc(corJsonFastRenderSize(recordP) + 1);
     }
-    else if (why != NULL)
-      COR_W("iotalora: %s: an uplink of %s/%s dropped - %s", sP->name, up.app, up.deviceId, why);
+
+    if (json != NULL)
+    {
+      corJsonFastRender(recordP, json);
+
+      int r = brokerP->sampleIn("iotalora", endpoint, json, up.time);
+
+      COR_V("iotalora: record on %s (%d): %s", endpoint, r, json);
+      free(json);
+    }
+    else
+      COR_W("iotalora: %s: an uplink of %s/%s dropped - %s", sP->name, up.app, up.deviceId, (why != NULL) ? why : "out of memory");
   }
 
   corAllocBufferReset(&ka, false);
@@ -467,15 +479,23 @@ static void uplinkIn(Server* sP, const char* topic, const char* payload, int len
 //
 // onMessage / onConnect / onDisconnect - a server's libmosquitto thread; it reconnects by itself
 //
+// loraServersClose has that thread cancelled (it may be waiting for a host that does not answer) - but not in here, where it may
+// have the mutex, or be in the broker
+//
 static void onMessage(struct mosquitto* m, void* userdata, const struct mosquitto_message* msgP)
 {
+  int cancelState;
+
   (void) m;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelState);
   uplinkIn((Server*) userdata, msgP->topic, (const char*) msgP->payload, msgP->payloadlen);
+  pthread_setcancelstate(cancelState, NULL);
 }
 
 static void onConnect(struct mosquitto* m, void* userdata, int rc)
 {
   Server* sP = (Server*) userdata;
+  int     cancelState;
 
   if (rc != 0)
   {
@@ -483,12 +503,13 @@ static void onConnect(struct mosquitto* m, void* userdata, int rc)
     return;
   }
 
-  sP->connected = true;
-
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelState);
   //
-  // Every application a DataChannel has - again after a reconnect: a clean session forgets them
+  // Every application a DataChannel has - again after a reconnect: a clean session forgets them. Connected under the mutex: a
+  // DataChannel added meanwhile is subscribed to here, or by loraEndpointAdd - not by both
   //
   pthread_mutex_lock(&mutex);
+  sP->connected = true;
   for (Endpoint* eP = endpointList; eP != NULL; eP = eP->next)
   {
     bool earlier = false;                             // an application once, however many DataChannels have it
@@ -510,6 +531,7 @@ static void onConnect(struct mosquitto* m, void* userdata, int rc)
   pthread_mutex_unlock(&mutex);
 
   COR_I("iotalora: connected to %s (%s)", sP->name, sP->desc);
+  pthread_setcancelstate(cancelState, NULL);
 }
 
 static void onDisconnect(struct mosquitto* m, void* userdata, int rc)
@@ -549,6 +571,13 @@ static int serverOpen(CorNode* configP)
   if (sP == NULL)
     return BRIDGE_ERR;
 
+  if ((configP->name[0] == 0) || (strchr(configP->name, '/') != NULL) || (strlen(configP->name) >= sizeof(sP->name)))
+  {
+    COR_E("iotalora: servers.%s - a server's name is 1 to %d characters, no '/'", configP->name, (int) sizeof(sP->name) - 1);
+    free(sP);
+    return BRIDGE_ERR;
+  }
+
   snprintf(sP->name, sizeof(sP->name), "%s", configP->name);
 
   if ((kind != NULL) && (strcmp(kind, "ttn") == 0))
@@ -576,13 +605,12 @@ static int serverOpen(CorNode* configP)
   }
 
   char        host[256];
-  const char* s     = &uri[skip];
-  const char* colon = strchr(s, ':');
-  const char* slash = strchr(s, '/');
-  int         len   = (colon != NULL) ? (int) (colon - s) : (slash != NULL) ? (int) (slash - s) : (int) strlen(s);
-  int         port  = (colon != NULL) ? atoi(&colon[1]) : ((tls == true) ? 8883 : 1883);
+  const char* s    = &uri[skip];
+  int         len  = strcspn(s, ":/");
+  char*       endP = (char*) &s[len];
+  long        port = (*endP == ':') ? strtol(&s[len + 1], &endP, 10) : ((tls == true) ? 8883 : 1883);
 
-  if ((len <= 0) || (len >= (int) sizeof(host)) || (port <= 0) || (port > 65535))
+  if ((len <= 0) || (len >= (int) sizeof(host)) || (port <= 0) || (port > 65535) || ((*endP != 0) && (*endP != '/')))
   {
     COR_E("iotalora: servers.%s.uri '%s' - no host, or a port that is no TCP port", sP->name, uri);
     free(sP);
@@ -591,7 +619,7 @@ static int serverOpen(CorNode* configP)
 
   memcpy(host, s, len);
   host[len] = 0;
-  snprintf(sP->desc, sizeof(sP->desc), "%s:%d", host, port);
+  snprintf(sP->desc, sizeof(sP->desc), "%s:%ld", host, port);
 
   sP->mosq = mosquitto_new(NULL, true, sP);
 
@@ -711,18 +739,17 @@ void loraServersClose(void)
 
 // -----------------------------------------------------------------------------
 //
-// infoValue - a channelInfo key's value ([ { "key": ..., "value": ... } ]) into buf; false: not there
+// infoValue - a channelInfo key's value ([ { "key": ..., "value": ... } ]) into buf, as it was if not there; false: out of memory
 //
 static bool infoValue(const char* info, const char* key, char* buf, int size)
 {
   if (info == NULL)
-    return false;
+    return true;
 
   CorAlloc ka;
   CorJson  cj;
   char     kaBuf[4 * 1024];
-  char*    copy  = strdup(info);
-  bool     found = false;
+  char*    copy = strdup(info);
 
   if (copy == NULL)
     return false;
@@ -738,15 +765,12 @@ static bool infoValue(const char* info, const char* key, char* buf, int size)
     const char* v = stringAt(itemP, "value", NULL);
 
     if ((k != NULL) && (v != NULL) && (strcmp(k, key) == 0))
-    {
       snprintf(buf, size, "%s", v);
-      found = true;
-    }
   }
 
   corAllocBufferReset(&ka, false);
   free(copy);
-  return found;
+  return true;
 }
 
 
@@ -762,7 +786,9 @@ int loraEndpointAdd(const char* endpoint, const char* info)
   char* app;
   char* device;
 
-  snprintf(copy, sizeof(copy), "%s", endpoint);
+  if (strlen(endpoint) >= sizeof(copy))
+    return BRIDGE_BAD_INPUT;
+  strcpy(copy, endpoint);
 
   if (((app = strchr(serverName, '/')) == NULL) || (app == serverName) || (app[1] == 0))
     return BRIDGE_BAD_INPUT;
@@ -775,7 +801,10 @@ int loraEndpointAdd(const char* endpoint, const char* info)
       return BRIDGE_BAD_INPUT;
   }
 
-  if ((strchr(app, '+') != NULL) || (strchr(app, '#') != NULL))
+  if ((app[0] == 0) || (strchr(app, '+') != NULL) || (strchr(app, '#') != NULL))
+    return BRIDGE_BAD_INPUT;
+
+  if ((strlen(app) > 255) || ((device != NULL) && (strlen(device) > 255)))
     return BRIDGE_BAD_INPUT;
 
   Server* sP;
@@ -790,11 +819,11 @@ int loraEndpointAdd(const char* endpoint, const char* info)
   }
 
   char      model[64] = "cayennelpp";
-  char      fPort[16] = "1";
+  char      fPort[64] = "1";
   DataModel m;
 
-  infoValue(info, "dataModel", model, sizeof(model));
-  infoValue(info, "fPort", fPort, sizeof(fPort));
+  if ((infoValue(info, "dataModel", model, sizeof(model)) == false) || (infoValue(info, "fPort", fPort, sizeof(fPort)) == false))
+    return BRIDGE_ERR;
 
   if (strcmp(model, "cayennelpp") == 0)               m = ModelLpp;
   else if (strcmp(model, "cbor") == 0)                m = ModelCbor;
@@ -805,9 +834,10 @@ int loraEndpointAdd(const char* endpoint, const char* info)
     return BRIDGE_BAD_INPUT;
   }
 
-  int port = atoi(fPort);
+  char* endP;
+  long  port = strtol(fPort, &endP, 10);
 
-  if ((port < 1) || (port > 223))
+  if ((port < 1) || (port > 223) || (*endP != 0))
   {
     COR_W("iotalora: DataChannel '%s' - fPort '%s' is a LoRaWAN application port, 1-223", endpoint, fPort);
     return BRIDGE_BAD_INPUT;
@@ -824,6 +854,15 @@ int loraEndpointAdd(const char* endpoint, const char* info)
   eP->device   = (device != NULL) ? strdup(device) : NULL;
   eP->model    = m;
   eP->fPort    = port;
+
+  if ((eP->endpoint == NULL) || (eP->app == NULL) || ((device != NULL) && (eP->device == NULL)))
+  {
+    free(eP->endpoint);
+    free(eP->app);
+    free(eP->device);
+    free(eP);
+    return BRIDGE_ERR;
+  }
 
   pthread_mutex_lock(&mutex);
 
@@ -939,6 +978,12 @@ static CorNode* unflatten(CorAlloc* kaP, CorNode* fragmentP, const char** whyP)
     if (copyP == NULL)
       return NULL;
 
+    if (corTreeLookup(containerP, segment) != NULL)
+    {
+      *whyP = "two columns name the same member, one as an object";
+      return NULL;
+    }
+
     copyP->name = segment;
     corTreeChildAdd(containerP, copyP);
   }
@@ -1009,13 +1054,14 @@ int loraPublish(const char* endpoint, const char* json)
   char*       copy      = corAlloc(&ka, len + 1);
   CorNode*    fragmentP = NULL;
   const char* why       = "out of memory";
-  int         r         = BRIDGE_BAD_INPUT;
+  int         r         = BRIDGE_ERR;
 
   if (copy != NULL)
   {
     memcpy(copy, json, len + 1);
     fragmentP = corJsonParse(&cj, copy);
     why       = "not a JSON object";
+    r         = BRIDGE_BAD_INPUT;
   }
 
   if ((fragmentP != NULL) && (fragmentP->type == CorObject))
@@ -1109,7 +1155,10 @@ int loraPublish(const char* endpoint, const char* json)
       free(message);
     }
     else if (why == NULL)
+    {
       why = "out of memory";
+      r   = BRIDGE_ERR;
+    }
   }
 
   if (why != NULL)

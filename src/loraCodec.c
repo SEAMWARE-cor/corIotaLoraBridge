@@ -19,7 +19,7 @@
 //
 // A LoRaWAN frame's payload as values, and values as a frame - see header.
 //
-#include <math.h>                                     // ldexp, isfinite, lround
+#include <math.h>                                     // ldexp, isfinite, round
 #include <stdbool.h>                                  // bool
 #include <stdint.h>                                   // uint64_t
 #include <stdio.h>                                    // snprintf
@@ -63,7 +63,7 @@ static int b64Value(char c)
 unsigned char* loraBase64Decode(CorAlloc* kaP, const char* text, int* lenP)
 {
   int            textLen = strlen(text);
-  unsigned char* out     = (unsigned char*) corAlloc(kaP, textLen * 3 / 4 + 3);
+  unsigned char* out     = (unsigned char*) corAlloc(kaP, (unsigned long long) textLen * 3 / 4 + 3);
   int            at      = 0;
   unsigned int   acc     = 0;
   int            bits    = 0;
@@ -97,6 +97,9 @@ unsigned char* loraBase64Decode(CorAlloc* kaP, const char* text, int* lenP)
       out[at++] = (unsigned char) ((acc >> bits) & 0xFF);
     }
   }
+
+  if (bits == 6)                                      // one digit over: no byte is made of 6 bits
+    return NULL;
 
   *lenP = at;
   return out;
@@ -287,10 +290,11 @@ int loraLppEncode(CorNode* fragmentP, unsigned char* out, int size, const char**
     if ((digital == false) && (analog == false))
       continue;
 
-    char* endP;
-    long  channel = strtol(&memberP->name[digital ? 12 : 11], &endP, 10);
+    const char* digits  = &memberP->name[digital ? 12 : 11];
+    char*       endP;
+    long        channel = strtol(digits, &endP, 10);
 
-    if ((*endP != 0) || (channel < 0) || (channel > 255))
+    if ((digits[0] < '0') || (digits[0] > '9') || (*endP != 0) || (channel > 255))
     {
       *whyP = "an LPP actuator's name ends in its channel, 0-255 (digital_out_3)";
       return -1;
@@ -331,13 +335,15 @@ int loraLppEncode(CorNode* fragmentP, unsigned char* out, int size, const char**
     }
     else
     {
-      long raw = lround(v * 100);
+      double hundredths = round(v * 100);
 
-      if ((raw < -32768) || (raw > 32767))
+      if ((hundredths < -32768) || (hundredths > 32767))
       {
         *whyP = "an analog_out value is -327.68 to 327.67";
         return -1;
       }
+
+      long raw = (long) hundredths;
 
       out[at++] = 3;
       out[at++] = (unsigned char) ((raw >> 8) & 0xFF);
@@ -560,9 +566,14 @@ static CorNode* cborItem(Cbor* cP, const char* name, int depth)
     text[total] = 0;
 
     if (major == 2)
-      return corTreeString(cP->kaP, name, loraBase64Encode(cP->kaP, (unsigned char*) text, total));
+      text = loraBase64Encode(cP->kaP, (unsigned char*) text, total);
+    else if ((int) strlen(text) != total)
+    {
+      cP->why = "a CBOR text with a NUL in it";
+      return NULL;
+    }
 
-    return corTreeString(cP->kaP, name, text);
+    return (text != NULL) ? corTreeString(cP->kaP, name, text) : NULL;
   }
 
   case 4:
@@ -629,7 +640,13 @@ static CorNode* cborItem(Cbor* cP, const char* name, int depth)
   case 6:
     return cborItem(cP, name, depth + 1);             // a tag: its content, the tag not kept
 
-  default:                                            // 7, the simple values
+  default:                                            // 7, the simple values. In two bytes, 32 and up alone (RFC 8949, 3.3)
+    if ((info == 24) && (arg < 32))
+    {
+      cP->why = "a CBOR simple value below 32 in two bytes";
+      return NULL;
+    }
+
     if (arg == 20) return corTreeBoolean(cP->kaP, name, false);
     if (arg == 21) return corTreeBoolean(cP->kaP, name, true);
     if ((arg == 22) || (arg == 23)) return corTreeNull(cP->kaP, name);
